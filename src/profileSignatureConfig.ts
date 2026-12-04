@@ -6,6 +6,7 @@ import {
 import { JwksProfileSignatureVerifier } from "./jwks/jwksProfileSignatureVerifier.js"
 import { parseProfileJwksUrl } from "./jwks/parseProfileJwksUrl.js"
 import { ProfileKeyStore } from "./jwks/profileKeyStore.js"
+import { parseProfileSignaturePolicy } from "./profileSignaturePolicy.js"
 import {
   DEFAULT_PROFILE_SIGNATURE_TOLERANCE_SECONDS,
   MAX_PROFILE_SIGNATURE_TOLERANCE_SECONDS,
@@ -13,6 +14,7 @@ import {
   PROFILE_JWKS_REFETCH_COOLDOWN_SECONDS,
   PROFILE_JWKS_URL_ENV,
   PROFILE_SIGNATURE_AUDIENCE_ENV,
+  PROFILE_SIGNATURE_POLICY_ENV,
   PROFILE_SIGNATURE_TOLERANCE_ENV,
 } from "./settings.js"
 
@@ -66,8 +68,10 @@ function parseInsecureSwitch(env: EnvironmentSource): boolean {
  *
  * Returns `undefined` when `MYCELIUM_JWKS_URL` is absent (verification
  * disabled, legacy behavior). With the URL set, `MYC_PROFILE_SIGNATURE_AUDIENCE`
- * is required. Every present setting is validated even when disabled; an
- * invalid one throws `ProfileSignatureConfigurationError`, never "disabled".
+ * is required. `MYC_PROFILE_SIGNATURE_POLICY` selects `classical` (default)
+ * or `dual`; `dual` on a runtime without ML-DSA-65 is an invalid setting.
+ * Every present setting is validated even when disabled; an invalid one
+ * throws `ProfileSignatureConfigurationError`, never "disabled".
  *
  * Synchronous and network-free: the keys are fetched on first use. Prefer
  * `prepareProfileSignatureVerifier()` at startup to download them before
@@ -79,6 +83,7 @@ export function loadProfileSignatureVerifierFromEnv(
 ): JwksProfileSignatureVerifier | undefined {
   const toleranceSeconds = parseTolerance(env)
   const audience = parseAudience(env)
+  const policy = parseProfileSignaturePolicy(env[PROFILE_SIGNATURE_POLICY_ENV])
   const allowInsecureHttp = parseInsecureSwitch(env)
 
   const rawUrl = env[PROFILE_JWKS_URL_ENV]
@@ -96,7 +101,12 @@ export function loadProfileSignatureVerifierFromEnv(
     fetcher,
     PROFILE_JWKS_REFETCH_COOLDOWN_SECONDS
   )
-  return new JwksProfileSignatureVerifier(store, toleranceSeconds, audience)
+  return new JwksProfileSignatureVerifier(
+    store,
+    toleranceSeconds,
+    audience,
+    policy
+  )
 }
 
 /**

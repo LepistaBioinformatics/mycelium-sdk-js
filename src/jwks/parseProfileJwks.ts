@@ -1,84 +1,35 @@
-import { createPublicKey, type KeyObject } from "node:crypto"
+import type { KeyObject } from "node:crypto"
 import { ProfileSignatureConfigurationError } from "../errors.js"
-import { isCanonicalKeyVersion } from "../profileSignatureVerifier.js"
+import { isJsonObject } from "./jwkMembers.js"
+import type { MlDsaPublicKey } from "./mlDsaPublicKey.js"
+import { readEd25519PublicJwk } from "./readEd25519PublicJwk.js"
+import { readMlDsaPublicJwk } from "./readMlDsaPublicJwk.js"
+import { TrustedProfileKeys } from "./trustedProfileKeys.js"
 
 const JWKS = "profile JWKS"
-const BASE64URL = /^[A-Za-z0-9_-]+$/
-const ED25519_PUBLIC_KEY_BYTES = 32
-
-type JsonObject = Record<string, unknown>
 
 function invalid(problem: string): ProfileSignatureConfigurationError {
   return new ProfileSignatureConfigurationError(`${JWKS} ${problem}`)
 }
 
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
+/** The keys of one algorithm being read, and the versions listed twice. */
+class KeysOfOneAlgorithm<Key> {
+  readonly #keys = new Map<string, Key>()
+  readonly #ambiguous = new Set<string>()
 
-function expectMember(
-  jwk: JsonObject,
-  name: string,
-  expected: string,
-  required: boolean
-): void {
-  if (!(name in jwk) && !required) return
-  if (jwk[name] !== expected) {
-    throw invalid(`entry member ${name} must be ${expected}`)
+  add(kid: string, key: Key): void {
+    if (this.#keys.has(kid)) this.#ambiguous.add(kid)
+    this.#keys.set(kid, key)
+  }
+
+  /** Every key whose version was listed once. */
+  unambiguous(): Map<string, Key> {
+    for (const kid of this.#ambiguous) this.#keys.delete(kid)
+    return this.#keys
   }
 }
 
-function readKid(jwk: JsonObject): string {
-  const kid = jwk.kid
-  if (typeof kid !== "string" || !isCanonicalKeyVersion(kid)) {
-    throw invalid("entry kid must be a canonical positive integer")
-  }
-  return kid
-}
-
-function readX(jwk: JsonObject): string {
-  const x = jwk.x
-  const isKey =
-    typeof x === "string" &&
-    BASE64URL.test(x) &&
-    Buffer.from(x, "base64url").length === ED25519_PUBLIC_KEY_BYTES &&
-    Buffer.from(x, "base64url").toString("base64url") === x
-  if (!isKey) throw invalid("entry x must be a 32-byte Base64URL key")
-  return x as string
-}
-
-function importEntry(entry: unknown): [string, KeyObject] {
-  if (!isObject(entry)) throw invalid("entry is not a JSON object")
-  if ("d" in entry) throw invalid("entry carries private key material (d)")
-
-  expectMember(entry, "kty", "OKP", true)
-  expectMember(entry, "crv", "Ed25519", true)
-  expectMember(entry, "use", "sig", false)
-  expectMember(entry, "alg", "EdDSA", false)
-
-  const kid = readKid(entry)
-  const x = readX(entry)
-  try {
-    const key = createPublicKey({
-      key: { kty: "OKP", crv: "Ed25519", x },
-      format: "jwk",
-    })
-    return [kid, key]
-  } catch {
-    throw invalid("entry x is not an Ed25519 key")
-  }
-}
-
-/**
- * Parse the gateway profile JWKS (`{"keys": [...]}`) into keys by `kid`.
- *
- * Strict and all-or-nothing: one unsafe entry (private member `d`, other key
- * type or curve, wrong length, non-canonical or duplicated `kid`, `use` other
- * than `sig`, `alg` other than `EdDSA`) refuses the whole document, so the
- * verifier keeps its last valid set. Unknown members are ignored (RFC 7517).
- * Throws `ProfileSignatureConfigurationError`.
- */
-export function parseProfileJwks(document: string): Map<string, KeyObject> {
+function readEntries(document: string): unknown[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(document)
@@ -86,16 +37,46 @@ export function parseProfileJwks(document: string): Map<string, KeyObject> {
     throw invalid("is not JSON")
   }
 
-  const entries = isObject(parsed) ? parsed.keys : undefined
+  const entries = isJsonObject(parsed) ? parsed.keys : undefined
   if (!Array.isArray(entries) || entries.length === 0) {
     throw invalid("has no keys array")
   }
+  return entries
+}
 
-  const keys = new Map<string, KeyObject>()
-  for (const entry of entries) {
-    const [kid, key] = importEntry(entry)
-    if (keys.has(kid)) throw invalid("has a duplicated kid")
-    keys.set(kid, key)
+/**
+ * Parse the gateway profile JWKS (`{"keys": [...]}`) into the trusted keys.
+ *
+ * Tolerant of the document and strict with each entry. One `kid` names up to
+ * two keys, told apart by their algorithm: Ed25519 and ML-DSA-65. An entry
+ * that is not exactly one of the two forms (another key type, a private
+ * member, a wrong length, a non-canonical `kid`, a `use` other than `sig`)
+ * is skipped, so a gateway can publish key types this verifier does not know
+ * yet. A `kid` listed twice for the same algorithm is trusted for neither.
+ *
+ * Throws `ProfileSignatureConfigurationError` only when the document is not
+ * a key set or leaves no usable key, so the verifier keeps its last valid
+ * set.
+ */
+export function parseProfileJwks(document: string): TrustedProfileKeys {
+  const classical = new KeysOfOneAlgorithm<KeyObject>()
+  const postQuantum = new KeysOfOneAlgorithm<MlDsaPublicKey>()
+  let skippedEntries = 0
+
+  for (const entry of readEntries(document)) {
+    const ed25519 = readEd25519PublicJwk(entry)
+    const mlDsa = ed25519 === undefined ? readMlDsaPublicJwk(entry) : undefined
+
+    if (ed25519 !== undefined) classical.add(...ed25519)
+    else if (mlDsa !== undefined) postQuantum.add(...mlDsa)
+    else skippedEntries += 1
   }
+
+  const keys = new TrustedProfileKeys(
+    classical.unambiguous(),
+    postQuantum.unambiguous(),
+    skippedEntries
+  )
+  if (keys.size === 0) throw invalid("has no usable key")
   return keys
 }

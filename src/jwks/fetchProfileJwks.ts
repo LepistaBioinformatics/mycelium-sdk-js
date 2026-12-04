@@ -1,14 +1,14 @@
-import type { KeyObject } from "node:crypto"
 import {
   PROFILE_JWKS_FETCH_TIMEOUT_SECONDS,
   PROFILE_JWKS_MAX_BYTES,
 } from "../settings.js"
 import { parseProfileJwks } from "./parseProfileJwks.js"
 import { readJwksCacheMaxAge } from "./readJwksCacheMaxAge.js"
+import type { TrustedProfileKeys } from "./trustedProfileKeys.js"
 
 /** A key set read from the gateway, with how long it may be cached. */
 export interface FetchedProfileJwks {
-  keys: ReadonlyMap<string, KeyObject>
+  keys: TrustedProfileKeys
   maxAgeSeconds: number
 }
 

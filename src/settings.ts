@@ -6,6 +6,8 @@ export const DEFAULT_REQUEST_ID_KEY = "x-mycelium-request-id"
 export const DEFAULT_CONNECTION_STRING_KEY = "x-mycelium-connection-string"
 export const DEFAULT_TENANT_ID_KEY = "x-mycelium-tenant-id"
 export const DEFAULT_PROFILE_SIGNATURE_KEY = "x-mycelium-profile-signature"
+/** Second, post-quantum (ML-DSA-65) signature of the same profile. */
+export const DEFAULT_PROFILE_SIGNATURE_PQ_KEY = "x-mycelium-profile-signature-pq"
 /** URL of the gateway profile JWKS; its presence enables verification. */
 export const PROFILE_JWKS_URL_ENV = "MYCELIUM_JWKS_URL"
 /** Development-only switch accepting an `http://` JWKS URL ("true"/"false"). */
@@ -31,3 +33,7 @@ export const DEFAULT_PROFILE_SIGNATURE_TOLERANCE_SECONDS = 60
 /** Largest accepted tolerance: it is the replay window of a signature. */
 export const MAX_PROFILE_SIGNATURE_TOLERANCE_SECONDS = 300
 export const MAX_PROFILE_SIGNATURE_BYTES = 4096
+/** Largest accepted `x-mycelium-profile-signature-pq` value. */
+export const MAX_PROFILE_SIGNATURE_PQ_BYTES = 8192
+/** Which signatures are required: `classical` (default) or `dual`. */
+export const PROFILE_SIGNATURE_POLICY_ENV = "MYC_PROFILE_SIGNATURE_POLICY"

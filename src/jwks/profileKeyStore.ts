@@ -1,9 +1,9 @@
-import type { KeyObject } from "node:crypto"
 import type { ProfileJwksFetcher } from "./fetchProfileJwks.js"
 import {
   PROFILE_JWKS_EMPTY_RETRY_SECONDS,
   PROFILE_JWKS_MAX_STALE_SECONDS,
 } from "../settings.js"
+import { TrustedProfileKeys } from "./trustedProfileKeys.js"
 
 /** Milliseconds clock, injectable for tests. */
 export type MonotonicClock = () => number
@@ -11,7 +11,7 @@ export type MonotonicClock = () => number
 const systemClock: MonotonicClock = () => performance.now()
 
 export interface CachedProfileKeys {
-  keys: ReadonlyMap<string, KeyObject>
+  keys: TrustedProfileKeys
   generation: number
 }
 
@@ -38,7 +38,7 @@ export class ProfileKeyStore {
   readonly #fetcher: ProfileJwksFetcher
   readonly #cooldownMs: number
   readonly #clock: MonotonicClock
-  #keys: ReadonlyMap<string, KeyObject> = new Map()
+  #keys = new TrustedProfileKeys()
   #generation = 0
   #freshUntil: number | undefined
   #lastAttempt: number | undefined
@@ -66,11 +66,11 @@ export class ProfileKeyStore {
   }
 
   /** The cached keys, or none once they outlived the maximum staleness. */
-  #trustedKeys(): ReadonlyMap<string, KeyObject> {
+  #trustedKeys(): TrustedProfileKeys {
     const outlived =
       this.#freshUntil !== undefined &&
       this.#clock() >= this.#freshUntil + PROFILE_JWKS_MAX_STALE_SECONDS * 1000
-    return outlived ? new Map() : this.#keys
+    return outlived ? new TrustedProfileKeys() : this.#keys
   }
 
   /** Fetch the set now; any failure rejects (startup must abort). */
@@ -141,7 +141,7 @@ export class ProfileKeyStore {
       this.#lastAttempt = this.#clock()
     }
 
-    this.#keys = new Map(fetched.keys)
+    this.#keys = fetched.keys
     this.#generation += 1
     this.#freshUntil = this.#clock() + fetched.maxAgeSeconds * 1000
   }

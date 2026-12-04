@@ -7,20 +7,28 @@ import {
 } from "../errors.js"
 import type { Profile } from "../models/profile.js"
 import {
+  CLASSICAL_SIGNATURE_SCHEME,
+  POST_QUANTUM_SIGNATURE_SCHEME,
+  type ProfileSignatureScheme,
+} from "../profileSignatureScheme.js"
+import {
   isCanonicalKeyVersion,
   type ProfileSignatureVerifier,
 } from "../profileSignatureVerifier.js"
-import { MAX_PROFILE_SIGNATURE_BYTES } from "../settings.js"
+import type { SignedProfileHeaders } from "../signedProfileHeaders.js"
 import { decodeAndDecompressProfileFromBase64 } from "./decodeAndDecompressProfileFromBase64.js"
+import { verifyMlDsaJws } from "./verifyMlDsaJws.js"
 
 /**
- * Strict, local verification of the downstream profile signature.
+ * Strict, local verification of the downstream profile signatures.
  *
- * Contract shared with the gateway and the Python SDK: compact JWS with
- * `alg: EdDSA` and the key version as `kid`; claims `{iat, ph, aud}` where
- * `ph` is the unpadded Base64URL SHA-256 of the exact `x-mycelium-profile`
- * value. Checks run in a fixed precedence so every SDK reports the same
- * `reason`. No network, file or environment access.
+ * Contract shared with the gateway and the other SDKs: each signature header
+ * is a compact JWS with the key version as `kid` and one fixed algorithm
+ * (`EdDSA` in `x-mycelium-profile-signature`, `ML-DSA-65` in
+ * `x-mycelium-profile-signature-pq`); claims `{iat, ph, aud}` where `ph` is
+ * the unpadded Base64URL SHA-256 of the exact `x-mycelium-profile` value.
+ * Checks run in a fixed precedence so every SDK reports the same `reason`.
+ * No network, file or environment access.
  *
  * Always `await` it: an un-awaited call would let the request through.
  */
@@ -60,37 +68,44 @@ function decodeSegment(segment: string): Record<string, unknown> | undefined {
   }
 }
 
-function splitToken(signatureHeader: string): string[] {
-  if (signatureHeader === "") throw reject("missing_signature")
+function splitToken(
+  signatureHeader: string,
+  scheme: ProfileSignatureScheme
+): string[] {
+  if (signatureHeader === "") throw reject(scheme.missing)
 
   const parts = signatureHeader.split(".")
   const oversized =
-    Buffer.byteLength(signatureHeader, "utf8") > MAX_PROFILE_SIGNATURE_BYTES
+    Buffer.byteLength(signatureHeader, "utf8") > scheme.maxBytes
   if (oversized || parts.length !== 3) throw reject("malformed_signature")
 
   return parts
 }
 
-function selectKey(
+/** The `kid` of a header that names the scheme's algorithm and nothing unsafe. */
+function selectKid(
   header: Record<string, unknown>,
-  verifier: ProfileSignatureVerifier
-): KeyObject {
-  if (header.alg !== "EdDSA") throw reject("unsupported_algorithm")
+  scheme: ProfileSignatureScheme
+): string {
+  if (header.alg !== scheme.algorithm) throw reject("unsupported_algorithm")
 
   const hasForbidden = FORBIDDEN_HEADER_MEMBERS.some((member) => member in header)
   if (hasForbidden) throw reject("malformed_signature")
 
   const kid = header.kid
-  const key =
-    typeof kid === "string" && isCanonicalKeyVersion(kid)
-      ? verifier.keyFor(kid)
-      : undefined
-  if (key === undefined) throw reject("unknown_key")
+  if (typeof kid !== "string" || !isCanonicalKeyVersion(kid)) {
+    throw reject("unknown_key")
+  }
 
+  return kid
+}
+
+function trusted<Key>(key: Key | undefined): Key {
+  if (key === undefined) throw reject("unknown_key")
   return key
 }
 
-async function verifyJws(token: string, key: KeyObject): Promise<Uint8Array> {
+async function verifyEdDsaJws(token: string, key: KeyObject): Promise<Uint8Array> {
   try {
     const { payload } = await compactVerify(token, key, {
       algorithms: ["EdDSA"],
@@ -158,42 +173,87 @@ function checkClaims(
   }
 }
 
+/** The payload of a token, once its signature is authentic under a trusted key. */
+function authenticPayload(
+  signatureHeader: string,
+  kid: string,
+  scheme: ProfileSignatureScheme,
+  verifier: ProfileSignatureVerifier
+): Promise<Uint8Array> | Uint8Array {
+  if (scheme === POST_QUANTUM_SIGNATURE_SCHEME) {
+    return verifyMlDsaJws(signatureHeader, trusted(verifier.postQuantumKeyFor(kid)))
+  }
+
+  return verifyEdDsaJws(signatureHeader, trusted(verifier.keyFor(kid)))
+}
+
+/** Verify that one signature header authenticates `profileHeader`. */
+async function verifySignatureHeader(
+  profileHeader: string,
+  signatureHeader: string,
+  scheme: ProfileSignatureScheme,
+  verifier: ProfileSignatureVerifier,
+  nowSeconds?: number
+): Promise<void> {
+  const parts = splitToken(signatureHeader, scheme)
+  const header = decodeSegment(parts[0] ?? "")
+  if (header === undefined) throw reject("malformed_signature")
+
+  const kid = selectKid(header, scheme)
+  const payload = await authenticPayload(signatureHeader, kid, scheme, verifier)
+  const claims = parseClaims(payload)
+  checkClaims(claims, profileHeader, verifier, resolveNow(nowSeconds))
+}
+
 /**
- * Verify that `signatureHeader` authenticates `profileHeader`.
+ * Verify that the signature headers authenticate the profile header.
+ *
+ * The Ed25519 signature is always required and checked first; its reason
+ * wins. Under the `dual` policy the ML-DSA-65 signature is required as well
+ * and checked by the same rules against the same profile, audience and time
+ * window: a missing, malformed or invalid one refuses the profile even when
+ * the Ed25519 signature is valid. Under `classical` the post-quantum header
+ * is never read.
  *
  * Rejects with `ProfileSignatureError` (stable `reason`) on any failure, and
  * with `RangeError` for an invalid verifier clock (internal error). Does not
  * decode the profile; see `verifyAndDecodeProfile`.
  */
 export async function verifyProfileSignature(
-  profileHeader: string,
-  signatureHeader: string,
+  headers: SignedProfileHeaders,
   verifier: ProfileSignatureVerifier,
   nowSeconds?: number
 ): Promise<void> {
-  if (profileHeader === "") throw reject("missing_profile")
+  if (headers.profile === "") throw reject("missing_profile")
 
-  const parts = splitToken(signatureHeader)
-  const header = decodeSegment(parts[0] ?? "")
-  if (header === undefined) throw reject("malformed_signature")
+  await verifySignatureHeader(
+    headers.profile,
+    headers.signature,
+    CLASSICAL_SIGNATURE_SCHEME,
+    verifier,
+    nowSeconds
+  )
+  if (verifier.policy !== "dual") return
 
-  const key = selectKey(header, verifier)
-  const payload = await verifyJws(signatureHeader, key)
-  const claims = parseClaims(payload)
-  checkClaims(claims, profileHeader, verifier, resolveNow(nowSeconds))
+  await verifySignatureHeader(
+    headers.profile,
+    headers.postQuantumSignature ?? "",
+    POST_QUANTUM_SIGNATURE_SCHEME,
+    verifier,
+    nowSeconds
+  )
 }
 
-/** Verify the signature, then decode the profile (`invalid_profile`). */
+/** Verify the signatures, then decode the profile (`invalid_profile`). */
 export async function verifyAndDecodeProfile(
-  profileHeader: string,
-  signatureHeader: string,
+  headers: SignedProfileHeaders,
   verifier: ProfileSignatureVerifier,
   nowSeconds?: number
 ): Promise<Profile> {
-  await verifyProfileSignature(profileHeader, signatureHeader, verifier, nowSeconds)
+  await verifyProfileSignature(headers, verifier, nowSeconds)
 
   try {
-    return decodeAndDecompressProfileFromBase64(profileHeader)
+    return decodeAndDecompressProfileFromBase64(headers.profile)
   } catch {
     throw reject("invalid_profile")
   }

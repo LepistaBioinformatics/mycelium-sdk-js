@@ -131,7 +131,7 @@ describe("prepareProfileSignatureVerifier", () => {
       fixedFetcher(["1", "2"])
     )
 
-    expect([...(verifier?.store.current().keys.keys() ?? [])]).toEqual(["1", "2"])
+    expect(verifier?.store.current().keys.keyVersions).toEqual(["1", "2"])
   })
 
   it("rejects when the keys cannot be fetched", async () => {

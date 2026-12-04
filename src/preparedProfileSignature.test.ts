@@ -26,13 +26,16 @@ it("imports the JWKS once and reuses the prepared keys on repeated verification"
   )!
   await verifier.prefetch()
   vi.mocked(createPublicKey).mockClear()
-  const preparedKey = verifier.store.current().keys.get("1")
+  const preparedKey = verifier.store.current().keys.keyFor("1")
 
   const vector = vectorNamed("valid_v1")
   for (let index = 0; index < 3; index += 1) {
-    const profile = await verifier.verifyAndDecode(vector.profileHeader, vector.signature, vector.nowSeconds)
+    const profile = await verifier.verifyAndDecode(
+      { profile: vector.profileHeader, signature: vector.signature },
+      vector.nowSeconds
+    )
     expect(profile.accId).toBe(CONTRACT.expectedValidProfile.accId)
-    expect(verifier.store.current().keys.get("1")).toBe(preparedKey)
+    expect(verifier.store.current().keys.keyFor("1")).toBe(preparedKey)
   }
 
   expect(fetcher).toHaveBeenCalledTimes(1)

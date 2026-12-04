@@ -44,7 +44,7 @@ describe("fetchProfileJwks over HTTP", () => {
   it("fetches the set and its cache lifetime", async () => {
     const fetched = await fetchProfileJwks(new URL(`${base}/jwks.json`))
 
-    expect([...fetched.keys.keys()]).toEqual(["1", "2"])
+    expect(fetched.keys.keyVersions).toEqual(["1", "2"])
     expect(fetched.maxAgeSeconds).toBe(600)
   })
 

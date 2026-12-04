@@ -1,8 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { ProfileSignatureError } from "../errors.js"
-import { TEST_AUDIENCE, publicKeysFor, vectorNamed } from "../testdata/profileSignatureContract.js"
+import { runtimeVerifiesMlDsa65 } from "../mlDsaRuntimeSupport.js"
+import type { ProfileSignaturePolicy } from "../profileSignaturePolicy.js"
+import {
+  TEST_AUDIENCE,
+  dualKeySetNamed,
+  dualVectorNamed,
+  publicKeysFor,
+  vectorNamed,
+} from "../testdata/profileSignatureContract.js"
 import type { ProfileJwksFetcher } from "./fetchProfileJwks.js"
 import { JwksProfileSignatureVerifier } from "./jwksProfileSignatureVerifier.js"
+import { parseProfileJwks } from "./parseProfileJwks.js"
 import { ProfileKeyStore } from "./profileKeyStore.js"
 
 /** A gateway stand-in whose published key set can change (or fail). */
@@ -34,7 +43,10 @@ function verifierFor(gateway: FakeGateway, cooldownSeconds: number) {
 /** `valid_v1` is signed by key 1; `valid_v2_during_rotation` by key 2. */
 async function verify(verifier: JwksProfileSignatureVerifier, version: "1" | "2") {
   const vector = vectorNamed(version === "1" ? "valid_v1" : "valid_v2_during_rotation")
-  return verifier.verifyAndDecode(vector.profileHeader, vector.signature, vector.nowSeconds)
+  return verifier.verifyAndDecode(
+    { profile: vector.profileHeader, signature: vector.signature },
+    vector.nowSeconds
+  )
 }
 
 async function reasonOf(promise: Promise<unknown>): Promise<string> {
@@ -79,7 +91,10 @@ describe("JwksProfileSignatureVerifier key cache", () => {
     const vector = vectorNamed("kid_not_canonical")
 
     const reason = await reasonOf(
-      verifier.verifyAndDecode(vector.profileHeader, vector.signature, vector.nowSeconds)
+      verifier.verifyAndDecode(
+    { profile: vector.profileHeader, signature: vector.signature },
+    vector.nowSeconds
+  )
     )
 
     expect(reason).toBe("unknown_key")
@@ -268,5 +283,63 @@ describe("JwksProfileSignatureVerifier key cache", () => {
     const verifier = new JwksProfileSignatureVerifier(store, 60, "reports-api")
 
     expect(await reasonOf(verify(verifier, "1"))).toBe("audience_mismatch")
+  })
+})
+
+describe("JwksProfileSignatureVerifier post-quantum key rotation", () => {
+  const vector = dualVectorNamed("valid_dual")
+
+  /** A gateway that publishes one named key set of the dual contract. */
+  function gatewayPublishing(keySet: string) {
+    const gateway = { keySet, fetches: 0 }
+    const fetcher: ProfileJwksFetcher = async () => {
+      gateway.fetches += 1
+      return { keys: parseProfileJwks(dualKeySetNamed(gateway.keySet)), maxAgeSeconds: 600 }
+    }
+    return { gateway, fetcher }
+  }
+
+  async function verifierOver(fetcher: ProfileJwksFetcher, policy: ProfileSignaturePolicy) {
+    const store = new ProfileKeyStore(URL_, fetcher, 0)
+    const verifier = new JwksProfileSignatureVerifier(store, 60, TEST_AUDIENCE, policy)
+    await verifier.prefetch()
+    return verifier
+  }
+
+  function verifyDual(verifier: JwksProfileSignatureVerifier, postQuantumSignature: string) {
+    return reasonOf(
+      verifier.verifyAndDecode(
+        { profile: vector.profileHeader, signature: vector.signature, postQuantumSignature },
+        vector.nowSeconds
+      )
+    )
+  }
+
+  describe.skipIf(!runtimeVerifiesMlDsa65())("policy dual", () => {
+    it("refetches when the post-quantum header names an unknown, canonical kid", async () => {
+      const { gateway, fetcher } = gatewayPublishing("classicalOnly")
+      const verifier = await verifierOver(fetcher, "dual")
+
+      gateway.keySet = "dual"
+
+      expect(await verifyDual(verifier, vector.postQuantumSignature!)).toBe("valid")
+      expect(gateway.fetches).toBe(2)
+    })
+
+    it("refetches once and still refuses a kid the gateway does not publish", async () => {
+      const { gateway, fetcher } = gatewayPublishing("classicalOnly")
+      const verifier = await verifierOver(fetcher, "dual")
+
+      expect(await verifyDual(verifier, vector.postQuantumSignature!)).toBe("unknown_key")
+      expect(gateway.fetches).toBe(2)
+    })
+  })
+
+  it("policy classical never refetches for the post-quantum header", async () => {
+    const { gateway, fetcher } = gatewayPublishing("classicalOnly")
+    const verifier = await verifierOver(fetcher, "classical")
+
+    expect(await verifyDual(verifier, vector.postQuantumSignature!)).toBe("valid")
+    expect(gateway.fetches).toBe(1)
   })
 })
