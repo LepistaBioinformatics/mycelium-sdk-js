@@ -4,6 +4,8 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { ProfileJwksFetcher } from "../jwks/fetchProfileJwks.js"
 import type { JwksProfileSignatureVerifier } from "../jwks/jwksProfileSignatureVerifier.js"
+import { parseProfileJwks } from "../jwks/parseProfileJwks.js"
+import { TrustedProfileKeys } from "../jwks/trustedProfileKeys.js"
 import { loadProfileSignatureVerifierFromEnv } from "../profileSignatureConfig.js"
 import { ProfileSignatureVerifier } from "../profileSignatureVerifier.js"
 
@@ -65,15 +67,15 @@ export const TEST_AUDIENCE = "billing-api"
 
 export const TEST_JWKS_URL = "https://gateway.test/.well-known/mycelium-profile-jwks.json"
 
-/** The contract public keys of the given versions, by `kid`. */
-export function publicKeysFor(versions: string[]): Map<string, KeyObject> {
+/** The contract Ed25519 public keys of the given versions, by `kid`. */
+export function publicKeysFor(versions: string[]): TrustedProfileKeys {
   const keys = new Map<string, KeyObject>()
   for (const version of versions) {
     const pem = CONTRACT.publicKeys[version]
     if (pem === undefined) throw new Error(`unknown key ${version}`)
     keys.set(version, createPublicKey({ key: pem, format: "pem" }))
   }
-  return keys
+  return new TrustedProfileKeys(keys)
 }
 
 /** A per-request verifier over fixed keys (no JWKS). */
@@ -123,7 +125,10 @@ export interface JwksContractVector {
   description: string
   document: string
   expected: "valid" | "invalid_jwks"
+  /** Versions trusted with an Ed25519 key. */
   expectedKids: string[]
+  /** Versions trusted with an ML-DSA-65 key. */
+  expectedPostQuantumKids: string[]
 }
 
 export interface JwksCacheVector {
@@ -141,6 +146,8 @@ export interface JwksUrlVector {
 export interface JwksContract {
   contract: Record<string, string | number>
   published: string
+  /** The body a gateway with `postQuantumSignatures = "dual"` serves. */
+  publishedDual: string
   vectors: JwksContractVector[]
   cacheControl: JwksCacheVector[]
   urls: JwksUrlVector[]
@@ -156,3 +163,73 @@ export const GATEWAY_JWKS_CONTRACT_FILE = join(
 export const JWKS_CONTRACT = JSON.parse(
   readFileSync(JWKS_CONTRACT_FILE, "utf8")
 ) as JwksContract
+
+// ? ---------------------------------------------------------------------------
+// ? Dual signature contract (dual-vectors.json)
+// ? ---------------------------------------------------------------------------
+
+export interface DualContractVector {
+  name: string
+  description: string
+  policy: "classical" | "dual"
+  /** Name of the JWKS document (`keySets`) the verifier trusts. */
+  keySet: string
+  profileHeader: string
+  signature: string
+  /** `null` means the request has no post-quantum header. */
+  postQuantumSignature: string | null
+  nowSeconds: number
+  toleranceSeconds: number
+  expectedAudience: string | null
+  expected: string
+}
+
+export interface DualSignatureContract {
+  contract: Record<string, string | number | string[]>
+  keySets: Record<string, string>
+  vectors: DualContractVector[]
+}
+
+export const DUAL_CONTRACT_FILE = join(here, "profile-signature", "dual-vectors.json")
+
+export const GATEWAY_DUAL_CONTRACT_FILE = join(
+  dirname(GATEWAY_CONTRACT_FILE),
+  "dual-vectors.json"
+)
+
+export const DUAL_CONTRACT = JSON.parse(
+  readFileSync(DUAL_CONTRACT_FILE, "utf8")
+) as DualSignatureContract
+
+export function dualVectorNamed(name: string): DualContractVector {
+  const vector = DUAL_CONTRACT.vectors.find((candidate) => candidate.name === name)
+  if (vector === undefined) throw new Error(`unknown dual vector ${name}`)
+  return vector
+}
+
+/** The JWKS document of a named key set of the dual contract. */
+export function dualKeySetNamed(name: string): string {
+  const document = DUAL_CONTRACT.keySets[name]
+  if (document === undefined) throw new Error(`unknown key set ${name}`)
+  return document
+}
+
+/** A JWKS-backed verifier whose gateway publishes a key set of the dual contract. */
+export function dualJwksVerifierFor(
+  policy: "classical" | "dual",
+  keySet = "dual"
+): JwksProfileSignatureVerifier {
+  const verifier = loadProfileSignatureVerifierFromEnv(
+    {
+      MYCELIUM_JWKS_URL: TEST_JWKS_URL,
+      MYC_PROFILE_SIGNATURE_AUDIENCE: TEST_AUDIENCE,
+      MYC_PROFILE_SIGNATURE_POLICY: policy,
+    },
+    async () => ({
+      keys: parseProfileJwks(dualKeySetNamed(keySet)),
+      maxAgeSeconds: 600,
+    })
+  )
+  if (verifier === undefined) throw new Error("verifier expected")
+  return verifier
+}

@@ -6,6 +6,7 @@ import { loadProfileSignatureVerifierFromEnv } from "./profileSignatureConfig.js
 import {
   DEFAULT_PROFILE_KEY,
   DEFAULT_PROFILE_SIGNATURE_KEY,
+  DEFAULT_PROFILE_SIGNATURE_PQ_KEY,
 } from "./settings.js"
 
 export const SIGNATURE_REJECTION_DETAIL = "Unable to verify Mycelium profile"
@@ -33,7 +34,10 @@ export type SignatureVerificationOutcome =
 
 function singleValue(
   values: string[] | undefined,
-  missingReason: "missing_profile" | "missing_signature"
+  missingReason:
+    | "missing_profile"
+    | "missing_signature"
+    | "missing_post_quantum_signature"
 ): string {
   if (values !== undefined && values.length > 1) {
     throw new ProfileSignatureError("duplicate_header")
@@ -90,6 +94,24 @@ function distinctValues(
 }
 
 /**
+ * The post-quantum signature header, read only when the policy needs it.
+ *
+ * Under the `classical` policy the header is not read at all, so nothing it
+ * carries can refuse a request the policy accepts.
+ */
+function postQuantumSignature(
+  message: IncomingMessage,
+  verifier: JwksProfileSignatureVerifier
+): string | undefined {
+  if (!verifier.requiresPostQuantumSignature) return undefined
+
+  return singleValue(
+    distinctValues(message, DEFAULT_PROFILE_SIGNATURE_PQ_KEY),
+    "missing_post_quantum_signature"
+  )
+}
+
+/**
  * Authenticate and decode the profile carried by a request.
  *
  * Never throws: rejections map to 403, anything unexpected to 500, both with
@@ -109,10 +131,11 @@ export async function verifyRequestProfile(
       distinctValues(message, DEFAULT_PROFILE_SIGNATURE_KEY),
       "missing_signature"
     )
-    const profile = await verifier.verifyAndDecode(
-      profileHeader,
-      signatureHeader
-    )
+    const profile = await verifier.verifyAndDecode({
+      profile: profileHeader,
+      signature: signatureHeader,
+      postQuantumSignature: postQuantumSignature(message, verifier),
+    })
     return { ok: true, profile }
   } catch (error) {
     if (error instanceof ProfileSignatureError) {

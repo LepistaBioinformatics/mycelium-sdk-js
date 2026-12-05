@@ -43,6 +43,7 @@ export const PROFILE_SIGNATURE_CONFIG_INVALID_CODE =
 export type ProfileSignatureRejectionReason =
   | "missing_profile"
   | "missing_signature"
+  | "missing_post_quantum_signature"
   | "duplicate_header"
   | "malformed_signature"
   | "unsupported_algorithm"

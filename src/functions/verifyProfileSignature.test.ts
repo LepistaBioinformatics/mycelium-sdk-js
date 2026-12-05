@@ -26,8 +26,7 @@ function verifierFor(vector: ContractVector) {
 async function outcomeOf(vector: ContractVector): Promise<string> {
   try {
     const profile = await verifyAndDecodeProfile(
-      vector.profileHeader,
-      vector.signature,
+      { profile: vector.profileHeader, signature: vector.signature },
       verifierFor(vector),
       vector.nowSeconds
     )
@@ -91,7 +90,10 @@ describe("verifyProfileSignature", () => {
 
   it("rejects an empty profile before parsing", async () => {
     await expect(
-      verifyProfileSignature("", vector.signature, verifierFor(vector))
+      verifyProfileSignature(
+        { profile: "", signature: vector.signature },
+        verifierFor(vector)
+      )
     ).rejects.toMatchObject({ reason: "missing_profile" })
   })
 
@@ -100,8 +102,7 @@ describe("verifyProfileSignature", () => {
     async (clock) => {
       await expect(
         verifyProfileSignature(
-          vector.profileHeader,
-          vector.signature,
+          { profile: vector.profileHeader, signature: vector.signature },
           verifierFor(vector),
           clock
         )
@@ -111,8 +112,7 @@ describe("verifyProfileSignature", () => {
 
   it("returns a promise that must be awaited", () => {
     const pending = verifyProfileSignature(
-      vector.profileHeader,
-      vector.signature,
+      { profile: vector.profileHeader, signature: vector.signature },
       verifierFor(vector),
       vector.nowSeconds
     )

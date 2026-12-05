@@ -1,15 +1,19 @@
 import Fastify from "fastify"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ProfileSignatureConfigurationError } from "../errors.js"
+import { runtimeVerifiesMlDsa65 } from "../mlDsaRuntimeSupport.js"
 import { resetSharedProfileSignatureVerifier } from "../profileSignatureEnforcement.js"
 import {
   DEFAULT_PROFILE_KEY,
   DEFAULT_PROFILE_SIGNATURE_KEY,
+  DEFAULT_PROFILE_SIGNATURE_PQ_KEY,
 } from "../settings.js"
 import {
   CONTRACT,
   JWKS_CONTRACT,
   TEST_AUDIENCE,
+  dualJwksVerifierFor,
+  dualVectorNamed,
   jwksVerifierFor,
   vectorNamed,
 } from "../testdata/profileSignatureContract.js"
@@ -34,7 +38,9 @@ async function buildApp(calls: { count: number }, reasons: string[], environment
   return app
 }
 
-function signed(vector = VALID): Headers {
+function signed(
+  vector: { profileHeader: string; signature: string } = VALID
+): Headers {
   return {
     [DEFAULT_PROFILE_KEY]: vector.profileHeader,
     [DEFAULT_PROFILE_SIGNATURE_KEY]: vector.signature,
@@ -106,6 +112,117 @@ describe("fastifyProfilePlugin with verification enabled", () => {
     expect(calls.count).toBe(0)
     expect(reasons).toEqual(["internal_error"])
     await app.close()
+  })
+})
+
+const DUAL = dualVectorNamed("valid_dual")
+
+function dualSigned(vector = DUAL): Headers {
+  return {
+    [DEFAULT_PROFILE_KEY]: vector.profileHeader,
+    [DEFAULT_PROFILE_SIGNATURE_KEY]: vector.signature,
+    [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: vector.postQuantumSignature ?? "",
+  }
+}
+
+async function injectWithPolicy(policy: "classical" | "dual", headers: Headers) {
+  const calls = { count: 0 }
+  const reasons: string[] = []
+  const app = Fastify()
+  await app.register(fastifyProfilePlugin, {
+    environment: "production",
+    signatureVerifier: dualJwksVerifierFor(policy),
+    onSignatureRejected: (reason) => reasons.push(reason),
+  })
+  app.get("/whoami", async () => {
+    calls.count += 1
+    return {}
+  })
+  const response = await app.inject({ method: "GET", url: "/whoami", headers })
+  await app.close()
+
+  return { status: response.statusCode, calls: calls.count, reasons }
+}
+
+describe("fastifyProfilePlugin with the post-quantum signature header", () => {
+  beforeEach(() => {
+    vi.spyOn(Date, "now").mockReturnValue(DUAL.nowSeconds * 1000)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it.each([
+    ["a dual pair", dualSigned()],
+    ["no post-quantum header", signed(DUAL)],
+    ["a garbage post-quantum header", { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: "garbage" }],
+    [
+      "a duplicated post-quantum header",
+      { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: ["garbage", "garbage"] },
+    ],
+  ])("policy classical never reads it: %s", async (_name, headers) => {
+    expect(await injectWithPolicy("classical", headers)).toEqual({
+      status: 200,
+      calls: 1,
+      reasons: [],
+    })
+  })
+
+  describe.skipIf(!runtimeVerifiesMlDsa65())("policy dual", () => {
+    it("accepts a profile signed twice by the gateway", async () => {
+      expect(await injectWithPolicy("dual", dualSigned())).toEqual({
+        status: 200,
+        calls: 1,
+        reasons: [],
+      })
+    })
+
+    it.each([
+      ["absent", signed(DUAL), "missing_post_quantum_signature"],
+      [
+        "empty",
+        { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: "" },
+        "missing_post_quantum_signature",
+      ],
+      [
+        "duplicated",
+        {
+          ...dualSigned(),
+          [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: [
+            DUAL.postQuantumSignature!,
+            DUAL.postQuantumSignature!,
+          ],
+        },
+        "duplicate_header",
+      ],
+      [
+        "corrupted",
+        dualSigned(dualVectorNamed("invalid_post_quantum_signature_corrupted")),
+        "invalid_signature",
+      ],
+      [
+        "an Ed25519 token",
+        { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: DUAL.signature },
+        "unsupported_algorithm",
+      ],
+    ])("rejects a post-quantum header that is %s", async (_name, headers, reason) => {
+      expect(await injectWithPolicy("dual", headers)).toEqual({
+        status: 403,
+        calls: 0,
+        reasons: [reason],
+      })
+    })
+
+    it("still reports the Ed25519 reason first", async () => {
+      const headers = dualSigned(
+        dualVectorNamed("classical_invalid_with_valid_post_quantum")
+      )
+
+      expect((await injectWithPolicy("dual", headers)).reasons).toEqual([
+        "invalid_signature",
+      ])
+    })
   })
 })
 

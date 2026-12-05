@@ -11,6 +11,7 @@ import {
   PROFILE_JWKS_PATH,
   PROFILE_JWKS_REFETCH_COOLDOWN_SECONDS,
   PROFILE_JWKS_EMPTY_RETRY_SECONDS,
+  PROFILE_SIGNATURE_POLICY_ENV,
 } from "../settings.js"
 import {
   CONTRACT,
@@ -23,13 +24,13 @@ import { parseProfileJwks } from "./parseProfileJwks.js"
 import { parseProfileJwksUrl } from "./parseProfileJwksUrl.js"
 import { readJwksCacheMaxAge } from "./readJwksCacheMaxAge.js"
 
-function outcomeOf(document: string): [string, string[]] {
+function outcomeOf(document: string): [string, string[], string[]] {
   try {
     const keys = parseProfileJwks(document)
-    return ["valid", [...keys.keys()].sort()]
+    return ["valid", keys.keyVersions, keys.postQuantumKeyVersions]
   } catch (error) {
     expect(error).toBeInstanceOf(ProfileSignatureConfigurationError)
-    return ["invalid_jwks", []]
+    return ["invalid_jwks", [], []]
   }
 }
 
@@ -40,6 +41,7 @@ describe("profile JWKS contract (gateway → JS)", () => {
       expect(outcomeOf(vector.document)).toEqual([
         vector.expected,
         vector.expectedKids,
+        vector.expectedPostQuantumKids,
       ])
     }
   )
@@ -80,11 +82,33 @@ describe("profile JWKS contract (gateway → JS)", () => {
     const published = parseProfileJwks(JWKS_CONTRACT.published)
     const pem = publicKeysFor(["1", "2"])
 
-    expect([...published.keys()]).toEqual(["1", "2"])
+    expect(published.keyVersions).toEqual(["1", "2"])
+    expect(published.postQuantumKeyVersions).toEqual([])
     for (const kid of ["1", "2"]) {
-      expect(published.get(kid)?.equals(pem.get(kid)!)).toBe(true)
+      expect(published.keyFor(kid)?.equals(pem.keyFor(kid)!)).toBe(true)
     }
     expect(Object.keys(CONTRACT.publicKeys).sort()).toEqual(["1", "2"])
+  })
+
+  it("dual document keeps the Ed25519 keys and adds one ML-DSA-65 key per kid", () => {
+    const published = parseProfileJwks(JWKS_CONTRACT.published)
+    const dual = parseProfileJwks(JWKS_CONTRACT.publishedDual)
+
+    expect(dual.keyVersions).toEqual(["1", "2"])
+    expect(dual.postQuantumKeyVersions).toEqual(["1", "2"])
+    expect(dual.size).toBe(4)
+    expect(dual.skippedEntries).toBe(0)
+    for (const kid of ["1", "2"]) {
+      expect(dual.keyFor(kid)?.equals(published.keyFor(kid)!)).toBe(true)
+    }
+  })
+
+  it("counts the entries it skipped", () => {
+    const vector = JWKS_CONTRACT.vectors.find(
+      (candidate) => candidate.name === "skipped_foreign_entry_among_good"
+    )
+
+    expect(parseProfileJwks(vector!.document).skippedEntries).toBe(1)
   })
 
   it("SDK constants match the gateway contract", () => {
@@ -93,6 +117,7 @@ describe("profile JWKS contract (gateway → JS)", () => {
       urlVariable: "MYCELIUM_JWKS_URL",
       insecureHttpVariable: "MYCELIUM_JWKS_ALLOW_INSECURE_HTTP",
       audienceVariable: "MYC_PROFILE_SIGNATURE_AUDIENCE",
+      policyVariable: PROFILE_SIGNATURE_POLICY_ENV,
       fetchTimeoutSeconds: PROFILE_JWKS_FETCH_TIMEOUT_SECONDS,
       maxBytes: PROFILE_JWKS_MAX_BYTES,
       refetchCooldownSeconds: PROFILE_JWKS_REFETCH_COOLDOWN_SECONDS,

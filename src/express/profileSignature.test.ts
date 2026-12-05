@@ -2,15 +2,19 @@ import express, { type RequestHandler } from "express"
 import supertest from "supertest"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ProfileSignatureConfigurationError } from "../errors.js"
+import { runtimeVerifiesMlDsa65 } from "../mlDsaRuntimeSupport.js"
 import { resetSharedProfileSignatureVerifier } from "../profileSignatureEnforcement.js"
 import {
   DEFAULT_PROFILE_KEY,
   DEFAULT_PROFILE_SIGNATURE_KEY,
+  DEFAULT_PROFILE_SIGNATURE_PQ_KEY,
 } from "../settings.js"
 import {
   CONTRACT,
   JWKS_CONTRACT,
   TEST_AUDIENCE,
+  dualJwksVerifierFor,
+  dualVectorNamed,
   jwksVerifierFor,
   vectorNamed,
 } from "../testdata/profileSignatureContract.js"
@@ -25,7 +29,9 @@ function verifier() {
   return jwksVerifierFor(["1"])
 }
 
-function signed(vector = VALID): Headers {
+function signed(
+  vector: { profileHeader: string; signature: string } = VALID
+): Headers {
   return {
     [DEFAULT_PROFILE_KEY]: vector.profileHeader,
     [DEFAULT_PROFILE_SIGNATURE_KEY]: vector.signature,
@@ -160,11 +166,117 @@ describe.each(ENTRY_POINTS)("Express %s with verification enabled", (_name, fact
   })
 })
 
+const DUAL = dualVectorNamed("valid_dual")
+
+function dualSigned(vector = DUAL): Headers {
+  return {
+    [DEFAULT_PROFILE_KEY]: vector.profileHeader,
+    [DEFAULT_PROFILE_SIGNATURE_KEY]: vector.signature,
+    [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: vector.postQuantumSignature ?? "",
+  }
+}
+
+async function sendWithPolicy(policy: "classical" | "dual", headers: Headers) {
+  const calls = { count: 0 }
+  const reasons: string[] = []
+  const handler = profileMiddleware({
+    environment: "production",
+    signatureVerifier: dualJwksVerifierFor(policy),
+    onSignatureRejected: (reason) => reasons.push(reason),
+  })
+  const response = await send(buildApp(handler, calls), headers)
+
+  return { status: response.status, calls: calls.count, reasons }
+}
+
+describe("Express with the post-quantum signature header", () => {
+  beforeEach(() => {
+    vi.spyOn(Date, "now").mockReturnValue(DUAL.nowSeconds * 1000)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it.each([
+    ["a dual pair", dualSigned()],
+    ["no post-quantum header", signed(DUAL)],
+    ["a garbage post-quantum header", { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: "garbage" }],
+    [
+      "a duplicated post-quantum header",
+      { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: ["garbage", "garbage"] },
+    ],
+  ])("policy classical never reads it: %s", async (_name, headers) => {
+    expect(await sendWithPolicy("classical", headers)).toEqual({
+      status: 200,
+      calls: 1,
+      reasons: [],
+    })
+  })
+
+  describe.skipIf(!runtimeVerifiesMlDsa65())("policy dual", () => {
+    it("accepts a profile signed twice by the gateway", async () => {
+      expect(await sendWithPolicy("dual", dualSigned())).toEqual({
+        status: 200,
+        calls: 1,
+        reasons: [],
+      })
+    })
+
+    it.each([
+      ["absent", signed(DUAL), "missing_post_quantum_signature"],
+      [
+        "empty",
+        { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: "" },
+        "missing_post_quantum_signature",
+      ],
+      [
+        "duplicated",
+        {
+          ...dualSigned(),
+          [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: [
+            DUAL.postQuantumSignature!,
+            DUAL.postQuantumSignature!,
+          ],
+        },
+        "duplicate_header",
+      ],
+      [
+        "corrupted",
+        dualSigned(dualVectorNamed("invalid_post_quantum_signature_corrupted")),
+        "invalid_signature",
+      ],
+      [
+        "an Ed25519 token",
+        { ...dualSigned(), [DEFAULT_PROFILE_SIGNATURE_PQ_KEY]: DUAL.signature },
+        "unsupported_algorithm",
+      ],
+    ])("rejects a post-quantum header that is %s", async (_name, headers, reason) => {
+      expect(await sendWithPolicy("dual", headers)).toEqual({
+        status: 403,
+        calls: 0,
+        reasons: [reason],
+      })
+    })
+
+    it("still reports the Ed25519 reason first", async () => {
+      const headers = dualSigned(
+        dualVectorNamed("classical_invalid_with_valid_post_quantum")
+      )
+
+      expect((await sendWithPolicy("dual", headers)).reasons).toEqual([
+        "invalid_signature",
+      ])
+    })
+  })
+})
+
 describe("Express factories read the environment at creation", () => {
   const variables = [
     "MYCELIUM_JWKS_URL",
     "MYCELIUM_JWKS_ALLOW_INSECURE_HTTP",
     "MYC_PROFILE_SIGNATURE_AUDIENCE",
+    "MYC_PROFILE_SIGNATURE_POLICY",
   ]
 
   afterEach(() => {
@@ -175,6 +287,7 @@ describe("Express factories read the environment at creation", () => {
 
   it.each([
     [{ MYCELIUM_JWKS_URL: "https://gateway.test/.well-known/mycelium-profile-jwks.json" }],
+    [{ MYC_PROFILE_SIGNATURE_POLICY: "post-quantum" }],
     [{ MYCELIUM_JWKS_URL: "http://gateway.test/.well-known/mycelium-profile-jwks.json", MYC_PROFILE_SIGNATURE_AUDIENCE: TEST_AUDIENCE }],
     [{ MYCELIUM_JWKS_URL: "not a url", MYC_PROFILE_SIGNATURE_AUDIENCE: TEST_AUDIENCE }],
   ])("invalid configuration throws when the middleware is created (%o)", (env) => {
