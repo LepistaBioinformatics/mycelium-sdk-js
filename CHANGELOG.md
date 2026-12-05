@@ -1,3 +1,23 @@
+## [3.0.0](https://github.com/LepistaBioinformatics/mycelium-sdk-js/compare/v2.2.0...v3.0.0) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+* the profile JWKS is read tolerantly. An entry that is
+not exactly an Ed25519 or an ML-DSA-65 public key is skipped and a kid
+listed twice for one algorithm is trusted for neither, instead of
+refusing the whole document. `parseProfileJwks`,
+`FetchedProfileJwks.keys` and `ProfileKeyStore.current().keys` hold a
+`TrustedProfileKeys` instead of a `Map`. `verifyProfileSignature`,
+`verifyAndDecodeProfile` and
+`JwksProfileSignatureVerifier.verifyAndDecode` take the headers as one
+object, `{ profile, signature, postQuantumSignature? }`.
+
+Co-Authored-By: Claude Mythos 5.2 <noreply@anthropic.com>
+
+### Features
+
+* verify the gateway's post-quantum profile signature ([ff48823](https://github.com/LepistaBioinformatics/mycelium-sdk-js/commit/ff488237e3ec2f7b52f8bc8e6d17ce19a2929ca6))
+
 ## [2.2.0](https://github.com/LepistaBioinformatics/mycelium-sdk-js/compare/v2.1.0...v2.2.0) (2026-11-22)
 
 ### Features
